@@ -78,6 +78,11 @@ void CalcLeafDersMulti(
     }
     const auto& zeroDers = MakeZeroDers(approxDimension, estimationMethod, error.GetHessianType());
     const auto hessianSize = zeroDers.SumDer2.Data.size();
+    /* Every block holds a gradient and a Hessian per leaf, leafCount * dimension * (dimension + 3) / 2
+     * doubles, so the blocks are mapped in windows of about one per thread and merged in index order
+     * instead of all at once, which keeps the result unchanged and the transient memory bounded.
+     */
+    const int maxBlocksInFlight = localExecutor->GetThreadCount() + 1;
     NCB::MapMerge(
         localExecutor,
         NCB::TSimpleIndexRangesGenerator<int>(NCB::TIndexRange<int>(sampleCount), /*blockSize*/Max<ui32>(1000, hessianSize / CB_THREAD_LIMIT)),
@@ -112,7 +117,8 @@ void CalcLeafDersMulti(
                 }
             }
         },
-        leafDers
+        leafDers,
+        maxBlocksInFlight
     );
 }
 
