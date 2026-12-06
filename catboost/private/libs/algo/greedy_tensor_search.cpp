@@ -688,19 +688,27 @@ static void ScoreCandidatesWithCtrExpansion(
         ? Min<int>(candidate->MaxCandidatesToExpandAtOnce, candidateCount)
         : candidateCount;
 
+    /* Expanding a border costs one pass over the objects plus a small per-border increment, so very small
+     * chunks spend most of their time on the pass. Chunks are never smaller than this many borders unless
+     * the list itself is, which keeps the pass amortized at a transient cost of a few columns per object.
+     */
+    constexpr int minBordersToExpandAtOnce = 16;
+
     int chunkBegin = 0;
     while (chunkBegin < candidateCount) {
         // a chunk ends on a (ctr, border) boundary so that all priors of a border are expanded together
         int chunkEnd = chunkBegin;
+        int bordersInChunk = 0;
         while (chunkEnd < candidateCount) {
             int groupEnd = chunkEnd + 1;
             while (groupEnd < candidateCount && IsSameCtrBorder(candidates[groupEnd], candidates[chunkEnd])) {
                 ++groupEnd;
             }
-            if (chunkEnd > chunkBegin && groupEnd - chunkBegin > maxAtOnce) {
+            if (bordersInChunk >= minBordersToExpandAtOnce && groupEnd - chunkBegin > maxAtOnce) {
                 break;
             }
             chunkEnd = groupEnd;
+            ++bordersInChunk;
         }
 
         // the chunk covers one contiguous border range per ctr
