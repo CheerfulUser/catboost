@@ -1,8 +1,13 @@
 #include "exception.h"
 #include "memory_utils.h"
 
+#include <util/generic/string.h>
+#include <util/generic/utility.h>
+#include <util/stream/file.h>
 #include <util/string/cast.h>
+#include <util/string/strip.h>
 #include <util/charset/utf8.h>
+#include <util/system/fs.h>
 #include <util/system/info.h>
 
 size_t NCB::ToAllocationSize(size_t size) {
@@ -62,4 +67,34 @@ ui64 ParseMemorySizeDescription(const TStringBuf description) {
         }
     }
     CB_ENSURE(false, "incomprehensible memory size description: " << description);
+}
+
+
+#if defined(_linux_)
+static ui64 ReadCgroupMemoryLimit(const TString& path) {
+    if (!NFs::Exists(path)) {
+        return Max<ui64>();
+    }
+    try {
+        const TString content = StripString(TFileInput(path).ReadAll());
+        if (content == "max") {
+            return Max<ui64>();
+        }
+        return FromString<ui64>(content);
+    } catch (...) {
+        return Max<ui64>();
+    }
+}
+#endif
+
+ui64 GetEffectiveCpuRamLimit(ui64 configuredLimit) {
+    if (configuredLimit != Max<ui64>()) {
+        return configuredLimit;
+    }
+    ui64 limit = NSystemInfo::TotalMemorySize();
+#if defined(_linux_)
+    limit = Min(limit, ReadCgroupMemoryLimit("/sys/fs/cgroup/memory.max"));
+    limit = Min(limit, ReadCgroupMemoryLimit("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+#endif
+    return limit;
 }

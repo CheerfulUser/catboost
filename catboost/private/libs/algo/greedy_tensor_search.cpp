@@ -62,9 +62,10 @@ namespace {
     };
 }
 
-void TrimOnlineCTRcache(const TVector<TFold*>& folds) {
+void TrimOnlineCTRcache(const TVector<TFold*>& folds, ui64 cpuRamLimit) {
+    const ui64 currentRss = NMemInfo::GetMemInfo().RSS;
     for (auto& fold : folds) {
-        fold->TrimOnlineCTR(MAX_ONLINE_CTR_FEATURES);
+        fold->TrimOnlineCTR(MAX_ONLINE_CTR_FEATURES, currentRss, cpuRamLimit);
     }
 }
 
@@ -1012,7 +1013,8 @@ static TCandidatesContext SelectDatasetFeaturesForScoring(
                 auto* ownedCtr = fold->GetOwnedCtrs(proj);
                 return ownedCtr && !ownedCtr->Data[proj].Feature.empty();
             };
-        const auto cpuUsedRamLimit = ParseMemorySizeDescription(ctx->Params.SystemOptions->CpuUsedRamLimit.Get());
+        const auto cpuUsedRamLimit = GetEffectiveCpuRamLimit(
+            ParseMemorySizeDescription(ctx->Params.SystemOptions->CpuUsedRamLimit.Get()));
         const ui32 learnSampleCount = learnData->GetObjectCount();
         SelectCtrsToDropAfterCalc(
             cpuUsedRamLimit,
@@ -1904,7 +1906,9 @@ void GreedyTensorSearch(
     TLearnContext* ctx,
     std::variant<TSplitTree, TNonSymmetricTreeStructure>* resTreeStructure) {
 
-    TrimOnlineCTRcache({fold});
+    TrimOnlineCTRcache(
+        {fold},
+        GetEffectiveCpuRamLimit(ParseMemorySizeDescription(ctx->Params.SystemOptions->CpuUsedRamLimit.Get())));
 
     ui32 learnSampleCount = data.Learn->ObjectsData->GetObjectCount();
     TVector<TIndexType> indices(learnSampleCount); // always for all documents

@@ -5155,7 +5155,11 @@ class CatBoostClassifier(CatBoost):
         Fold length multiplier. Should be greater than 1
     used_ram_limit : string or number, [default=None]
         Set a limit on memory consumption (value like '1.2gb' or 1.2e9).
-        WARNING: Currently this option affects CTR memory usage only.
+        If not set, the cgroup memory limit (Linux) or the total physical memory is used.
+        WARNING: Currently this option affects CTR memory usage only: cached online CTR
+        columns are dropped when the limit would be exceeded, and final CTR calculation
+        concurrency is bounded by it. It does not limit approx/derivative storage,
+        which is proportional to rows x classes x folds.
     gpu_ram_part : float, [default=0.95]
         Fraction of the GPU RAM to use for training, a value from (0, 1].
     pinned_memory_size: int [default=None]

@@ -1058,8 +1058,8 @@ static void TrainModel(
 
     pools.Learn = ShuffleLearnDataIfNeeded(catBoostOptions, pools.Learn, executor, &rand);
 
-    const ui64 cpuUsedRamLimit = ParseMemorySizeDescription(
-        catBoostOptions.SystemOptions->CpuUsedRamLimit.Get()
+    const ui64 cpuUsedRamLimit = GetEffectiveCpuRamLimit(
+        ParseMemorySizeDescription(catBoostOptions.SystemOptions->CpuUsedRamLimit.Get())
     );
 
     const bool haveLearnFeaturesInMemory = HaveFeaturesInMemory(

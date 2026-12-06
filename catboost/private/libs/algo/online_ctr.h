@@ -20,6 +20,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
+#include <util/generic/utility.h>
 #include <util/system/types.h>
 #include <util/system/yassert.h>
 
@@ -105,6 +106,37 @@ public:
 
     void EnsureProjectionInData(const TProjection& projection) {
         Data[projection];
+    }
+
+    // bytes held by the computed ctr columns of one projection
+    static size_t GetProjectionDataSize(const TOnlineCtrPerProjectionData& projectionData) {
+        size_t size = 0;
+        for (const auto& ctrData : projectionData.Feature) {
+            for (size_t borderIdx = 0; borderIdx < ctrData.GetYSize(); ++borderIdx) {
+                for (size_t priorIdx = 0; priorIdx < ctrData.GetXSize(); ++priorIdx) {
+                    size += ctrData[borderIdx][priorIdx].size();
+                }
+            }
+        }
+        return size;
+    }
+
+    // bytes held by all computed ctr columns
+    size_t GetDataSize() const {
+        size_t size = 0;
+        for (const auto& projectionAndData : Data) {
+            size += GetProjectionDataSize(projectionAndData.second);
+        }
+        return size;
+    }
+
+    // bytes held by the largest computed projection, an estimate of the next computation's footprint
+    size_t GetMaxProjectionDataSize() const {
+        size_t size = 0;
+        for (const auto& projectionAndData : Data) {
+            size = Max(size, GetProjectionDataSize(projectionAndData.second));
+        }
+        return size;
     }
 
     void DropEmptyData();

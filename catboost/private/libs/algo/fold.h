@@ -116,8 +116,18 @@ public:
         return BodyTailArr[0].Approx.ysize();
     }
 
-    void TrimOnlineCTR(size_t maxOnlineCTRFeatures) {
-        if (OwnedOnlineCtrs && OwnedOnlineCtrs->Data.size() > maxOnlineCTRFeatures) {
+    /* Drop the cached combination ctrs when the cache holds more than maxOnlineCTRFeatures projections
+     * or when the process would exceed cpuRamLimit by computing one more projection of the largest size
+     * seen so far. The ctrs used by the current tree are recomputed by the caller after trimming.
+     */
+    void TrimOnlineCTR(size_t maxOnlineCTRFeatures, ui64 currentRss, ui64 cpuRamLimit) {
+        if (!OwnedOnlineCtrs || OwnedOnlineCtrs->Data.empty()) {
+            return;
+        }
+        const bool tooManyProjections = OwnedOnlineCtrs->Data.size() > maxOnlineCTRFeatures;
+        const bool noRoomForNextProjection
+            = currentRss + OwnedOnlineCtrs->GetMaxProjectionDataSize() > cpuRamLimit;
+        if (tooManyProjections || noRoomForNextProjection) {
             OwnedOnlineCtrs->Data.clear();
         }
     }

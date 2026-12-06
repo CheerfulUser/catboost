@@ -12,7 +12,7 @@ struct TSplitTree;
 struct TNonSymmetricTreeStructure;
 
 
-void TrimOnlineCTRcache(const TVector<TFold*>& folds);
+void TrimOnlineCTRcache(const TVector<TFold*>& folds, ui64 cpuRamLimit);
 
 void GreedyTensorSearch(
     const NCB::TTrainingDataProviders& data,

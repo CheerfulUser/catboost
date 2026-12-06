@@ -14,6 +14,7 @@
 
 #include <catboost/libs/data/data_provider.h>
 #include <catboost/libs/helpers/interrupt.h>
+#include <catboost/libs/helpers/memory_utils.h>
 #include <catboost/libs/helpers/query_info_helper.h>
 #include <catboost/libs/logging/profile_info.h>
 #include <catboost/private/libs/algo/approx_calcer/leafwise_approx_calcer.h>
@@ -248,8 +249,10 @@ void TrainOneIteration(const NCB::TTrainingDataProviders& data, TLearnContext* c
             trainFolds.push_back(&ctx->LearnProgress->Folds[foldId]);
         }
 
-        TrimOnlineCTRcache(trainFolds);
-        TrimOnlineCTRcache({ &ctx->LearnProgress->AveragingFold });
+        const ui64 cpuRamLimit = GetEffectiveCpuRamLimit(
+            ParseMemorySizeDescription(ctx->Params.SystemOptions->CpuUsedRamLimit.Get()));
+        TrimOnlineCTRcache(trainFolds, cpuRamLimit);
+        TrimOnlineCTRcache({ &ctx->LearnProgress->AveragingFold }, cpuRamLimit);
         {
             TVector<TFold*> allFolds = trainFolds;
             allFolds.push_back(&ctx->LearnProgress->AveragingFold);
