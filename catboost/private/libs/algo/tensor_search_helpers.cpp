@@ -464,15 +464,18 @@ static void CalcWeightedData(
                 NPar::ILocalExecutor::TExecRangeParams(begin, bt.TailFinish).SetBlockSize(4000),
                 NPar::TLocalExecutor::WAIT_COMPLETE);
         }
-        for (int dim = 0; dim < approxDimension; ++dim) {
-            const double* weightedDerivativesData = bt.WeightedDerivatives[dim].data();
-            double* sampleWeightedDerivativesData = bt.SampleWeightedDerivatives[dim].data();
-            localExecutor->ExecRange(
-                [=](int z) {
-                    sampleWeightedDerivativesData[z] = weightedDerivativesData[z] * sampleWeightsData[z];
-                },
-                NPar::ILocalExecutor::TExecRangeParams(begin, bt.TailFinish).SetBlockSize(4000),
-                NPar::TLocalExecutor::WAIT_COMPLETE);
+        // empty when the fold has no learn or pairwise weights: TCalcScoreFold forms the product while sampling
+        if (!bt.SampleWeightedDerivatives.empty()) {
+            for (int dim = 0; dim < approxDimension; ++dim) {
+                const double* weightedDerivativesData = bt.WeightedDerivatives[dim].data();
+                double* sampleWeightedDerivativesData = bt.SampleWeightedDerivatives[dim].data();
+                localExecutor->ExecRange(
+                    [=](int z) {
+                        sampleWeightedDerivativesData[z] = weightedDerivativesData[z] * sampleWeightsData[z];
+                    },
+                    NPar::ILocalExecutor::TExecRangeParams(begin, bt.TailFinish).SetBlockSize(4000),
+                    NPar::TLocalExecutor::WAIT_COMPLETE);
+            }
         }
     }
 

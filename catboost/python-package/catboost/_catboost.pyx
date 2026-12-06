@@ -3181,11 +3181,25 @@ cdef object _set_features_order_data_pd_data_frame(
         else:
             if is_cat_feature_mask[flat_feature_idx]:
                 column_values = column_data.to_numpy()
-                _set_features_order_data_frame_generic_categorical_column(
-                    flat_feature_idx,
-                    column_values,
-                    builder_visitor
-                )
+                # hash each distinct value once and map rows through integer codes, as for 'category' dtype;
+                # fall back to per-row hashing for values that cannot be factorized
+                try:
+                    categories_codes, categories = pd.factorize(column_values)
+                except TypeError:
+                    categories_codes = None
+                if categories_codes is not None:
+                    _set_features_order_data_frame_categorical_column(
+                        flat_feature_idx,
+                        categories,
+                        np.ascontiguousarray(categories_codes),
+                        py_builder_visitor
+                    )
+                else:
+                    _set_features_order_data_frame_generic_categorical_column(
+                        flat_feature_idx,
+                        column_values,
+                        builder_visitor
+                    )
             elif is_text_feature_mask[flat_feature_idx]:
                 column_values = column_data.to_numpy()
                 _set_features_order_data_frame_generic_text_column(

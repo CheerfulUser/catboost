@@ -159,8 +159,13 @@ static void CalcOnlineCTRClasses(
     TVector<float> norm;
     CalcNormalization(priors, &shift, &norm);
 
-    // ensure blocks have reasonable size
-    const int blockSize = (1000 + targetBorderCount - 1) / targetBorderCount + 100;
+    /* Each block writes one contiguous run per (border, prior) output column, so larger blocks mean longer
+     * sequential writes. The per-block count buffer is targetBorderCount * blockSize ints; keep it within
+     * a fixed byte budget that fits the L2 cache and never below the minimum block.
+     */
+    constexpr int goodCountBufferByteBudget = 1 << 20;
+    constexpr int minBlockSize = 128;
+    const int blockSize = Max(minBlockSize, goodCountBufferByteBudget / (targetBorderCount * (int)sizeof(int)));
     TVector<int> totalCountByDoc(blockSize);
     TVector<TVector<int>> goodCountByBorderByDoc(targetBorderCount, TVector<int>(blockSize));
     TBucketsView bv(leafCount, targetClassesCount, scratchCache);
@@ -870,6 +875,7 @@ void ComputeOnlineCTRs(
         &ctx->ScratchCache,
         &onlineCtrWriter
     );
+    onlineCtrStorage->Touch(proj);
 }
 
 void CalcFinalCtrsImpl(

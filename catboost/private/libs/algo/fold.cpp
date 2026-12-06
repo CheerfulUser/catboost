@@ -186,7 +186,9 @@ TFold TFold::BuildDynamicFold(
             );
         }
         AllocateRank2(approxDimension, bt.TailFinish, bt.WeightedDerivatives);
-        ResizeRank2(approxDimension, bt.TailFinish, bt.SampleWeightedDerivatives);
+        if (hasPairwiseWeights || !ff.GetLearnWeights().empty()) {
+            ResizeRank2(approxDimension, bt.TailFinish, bt.SampleWeightedDerivatives);
+        }
         if (hasPairwiseWeights) {
             bt.PairwiseWeights.insert(
                 bt.PairwiseWeights.begin(),
@@ -277,7 +279,9 @@ TFold TFold::BuildPlainFold(
 
         InitApproxes(learnSampleCount, startingApprox, approxDimension, storeExpApproxes, &(bt.Approx));
         AllocateRank2(approxDimension, learnSampleCount, bt.WeightedDerivatives);
-        ResizeRank2(approxDimension, learnSampleCount, bt.SampleWeightedDerivatives);
+        if (hasPairwiseWeights || !ff.GetLearnWeights().empty()) {
+            ResizeRank2(approxDimension, learnSampleCount, bt.SampleWeightedDerivatives);
+        }
         if (hasPairwiseWeights) {
             bt.PairwiseWeights.resize(learnSampleCount);
             CalcPairwiseWeights(ff.LearnQueriesInfo, bt.TailQueryFinish, &bt.PairwiseWeights);

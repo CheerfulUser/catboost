@@ -54,7 +54,11 @@ public:
         TVector<TVector<double>> Approx;  // [dim][]
         TVector<TVector<double>> WeightedDerivatives;  // [dim][]
         // TODO(annaveronika): make a single vector<vector> for all BodyTail
-        TVector<TVector<double>> SampleWeightedDerivatives;  // [dim][]
+        /* [dim][], WeightedDerivatives * SampleWeights.
+         * Empty when the fold has neither learn weights nor pairwise weights: SampleWeights then holds
+         * the bootstrap weights alone and TCalcScoreFold forms the product while sampling.
+         */
+        TVector<TVector<double>> SampleWeightedDerivatives;
         TVector<float> PairwiseWeights;  // [dim][]
         TVector<float> SamplePairwiseWeights;  // [dim][]
 
@@ -116,20 +120,20 @@ public:
         return BodyTailArr[0].Approx.ysize();
     }
 
-    /* Drop the cached combination ctrs when the cache holds more than maxOnlineCTRFeatures projections
-     * or when the process would exceed cpuRamLimit by computing one more projection of the largest size
-     * seen so far. The ctrs used by the current tree are recomputed by the caller after trimming.
+    /* Evict cached combination ctrs, least recently used first, until at most maxOnlineCTRFeatures
+     * projections remain and the process can compute one more projection of the largest size seen so far
+     * without exceeding cpuRamLimit. The ctrs used by the current tree are recomputed by the caller if
+     * they were evicted.
      */
     void TrimOnlineCTR(size_t maxOnlineCTRFeatures, ui64 currentRss, ui64 cpuRamLimit) {
         if (!OwnedOnlineCtrs || OwnedOnlineCtrs->Data.empty()) {
             return;
         }
-        const bool tooManyProjections = OwnedOnlineCtrs->Data.size() > maxOnlineCTRFeatures;
-        const bool noRoomForNextProjection
-            = currentRss + OwnedOnlineCtrs->GetMaxProjectionDataSize() > cpuRamLimit;
-        if (tooManyProjections || noRoomForNextProjection) {
-            OwnedOnlineCtrs->Data.clear();
-        }
+        const ui64 neededForNextProjection = currentRss + OwnedOnlineCtrs->GetMaxProjectionDataSize();
+        const size_t bytesToFree
+            = neededForNextProjection > cpuRamLimit ? neededForNextProjection - cpuRamLimit : 0;
+        OwnedOnlineCtrs->EvictLeastRecentlyUsed(maxOnlineCTRFeatures, bytesToFree);
+        OwnedOnlineCtrs->DropEmptyData();
     }
 
     const TVector<float>& GetLearnWeights() const { return LearnWeights; }

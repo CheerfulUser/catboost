@@ -422,6 +422,40 @@ static inline TData GetElement(const TData* source, size_t j) {
     return source[j];
 }
 
+// dst[i] = src[j] * weights[j] for the selected j, used when the fold stores no premultiplied derivatives
+template <typename TDstRef>
+static inline void SetWeightedElements(
+    TArrayRef<const bool> srcControlRef,
+    TConstArrayRef<double> srcRef,
+    TConstArrayRef<float> srcWeightsRef,
+    TDstRef dstRef,
+    int* dstCount
+) {
+    const float* weightsData = srcWeightsRef.data();
+    const auto getWeightedElement = [weightsData](const double* source, size_t j) {
+        return source[j] * weightsData[j];
+    };
+    const double* sourceData = srcRef.data();
+    const size_t sourceCount = srcRef.size();
+    const size_t destinationCount = dstRef.size();
+    if (sourceData != nullptr && srcControlRef.size() == destinationCount) {
+        auto* __restrict destinationData = dstRef.data();
+        for (size_t j = 0; j < sourceCount; ++j) {
+            destinationData[j] = getWeightedElement(sourceData, j);
+        }
+        *dstCount = sourceCount;
+        return;
+    }
+    size_t endElementIdx = 0;
+    size_t sourceIdx = 0;
+    const bool isDenseControl = sourceCount <= destinationCount * 64;
+    if (isDenseControl) {
+        SetElementsDenseUnrolled(srcControlRef, srcRef, getWeightedElement, dstRef, &endElementIdx, &sourceIdx);
+    }
+    SetElementsSparse(srcControlRef, srcRef, getWeightedElement, dstRef, &endElementIdx, &sourceIdx);
+    *dstCount = endElementIdx;
+}
+
 template <typename TData, typename TDstRef>
 static inline void SetElementsToConstant(
     TArrayRef<const bool> srcControlRef,
@@ -517,13 +551,23 @@ void TCalcScoreFold::SelectBlockFromFold(const TFoldType& fold, TSlice srcBlock,
                 dstBlock.GetRef(dstBodyTail.WeightedDerivatives[dim]),
                 &bodyCount
             );
-            SetElements(
-                srcControlRef,
-                srcTailBlock.GetConstRef(srcBodyTail.SampleWeightedDerivatives[dim]),
-                GetElement<double>,
-                dstBlock.GetRef(dstBodyTail.SampleWeightedDerivatives[dim]),
-                &tailCount
-            );
+            if (srcBodyTail.SampleWeightedDerivatives.empty()) {
+                SetWeightedElements(
+                    srcControlRef,
+                    srcTailBlock.GetConstRef(srcBodyTail.WeightedDerivatives[dim]),
+                    srcTailBlock.GetConstRef(fold.SampleWeights),
+                    dstBlock.GetRef(dstBodyTail.SampleWeightedDerivatives[dim]),
+                    &tailCount
+                );
+            } else {
+                SetElements(
+                    srcControlRef,
+                    srcTailBlock.GetConstRef(srcBodyTail.SampleWeightedDerivatives[dim]),
+                    GetElement<double>,
+                    dstBlock.GetRef(dstBodyTail.SampleWeightedDerivatives[dim]),
+                    &tailCount
+                );
+            }
         }
         dstBodyTail.BodyFinish += bodyCount; // these atomics may take up to 2-3% of iteration time
         dstBodyTail.TailFinish += tailCount;

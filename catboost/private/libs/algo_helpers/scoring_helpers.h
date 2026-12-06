@@ -1,5 +1,7 @@
 #pragma once
 
+#include "scratch_cache.h"
+
 #include <catboost/private/libs/algo/calc_score_cache.h>
 
 #include <util/generic/array_ref.h>
@@ -21,6 +23,33 @@ public:
         Data = TArrayRef<T>(Buf);
     }
 
+    // noninitializing, memory borrowed from scratchCache and returned to it on destruction
+    TDataRefOptionalHolder(size_t size, NCB::TScratchCache* scratchCache)
+        : Blob(scratchCache->GetScratchBlob())
+        , ScratchCache(scratchCache)
+    {
+        Data = NCB::GrowScratchBlob<T>(size, Blob.Get());
+    }
+
+    TDataRefOptionalHolder(const TDataRefOptionalHolder&) = delete;
+    TDataRefOptionalHolder& operator=(const TDataRefOptionalHolder&) = delete;
+
+    TDataRefOptionalHolder(TDataRefOptionalHolder&& rhs) noexcept {
+        MoveFrom(std::move(rhs));
+    }
+
+    TDataRefOptionalHolder& operator=(TDataRefOptionalHolder&& rhs) noexcept {
+        if (this != &rhs) {
+            ReleaseBlob();
+            MoveFrom(std::move(rhs));
+        }
+        return *this;
+    }
+
+    ~TDataRefOptionalHolder() {
+        ReleaseBlob();
+    }
+
     bool NonInited() const {
         return Data.data() == nullptr;
     }
@@ -34,8 +63,29 @@ public:
     }
 
 private:
+    void MoveFrom(TDataRefOptionalHolder&& rhs) {
+        Data = rhs.Data;
+        Buf = std::move(rhs.Buf);
+        Blob = std::move(rhs.Blob);
+        ScratchCache = rhs.ScratchCache;
+        rhs.Data = TArrayRef<T>();
+        rhs.Blob.Reset();
+        rhs.ScratchCache = nullptr;
+    }
+
+    void ReleaseBlob() {
+        if (ScratchCache && Blob) {
+            ScratchCache->ReleaseScratchBlob(std::move(Blob));
+        }
+        Blob.Reset();
+        ScratchCache = nullptr;
+    }
+
+private:
     TArrayRef<T> Data;
     TVector<T> Buf;
+    TAtomicSharedPtr<TVector<ui8>> Blob;
+    NCB::TScratchCache* ScratchCache = nullptr;
 };
 
 using TBucketStatsRefOptionalHolder = TDataRefOptionalHolder<TBucketStats>;

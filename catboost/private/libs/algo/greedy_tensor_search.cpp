@@ -674,6 +674,8 @@ static void CalcBestScore(
                 auto* ownedCtr = fold->GetOwnedCtrs(proj);
                 if (ownedCtr && ownedCtr->Data.at(proj).Feature.empty()) {
                     ComputeOnlineCTRs(data, *fold, proj, ctx, ownedCtr);
+                } else if (ownedCtr) {
+                    ownedCtr->Touch(proj);
                 }
             }
             TVector<TVector<double>> allScores(candidate.Candidates.size());
@@ -705,7 +707,8 @@ static void CalcBestScore(
                         &ctx->PrevTreeLevelStats,
                         /*stats3d*/nullptr,
                         /*pairwiseStats*/nullptr,
-                        scoreCalcer.Get());
+                        scoreCalcer.Get(),
+                        &ctx->ScratchCache);
                     scoreCalcer->GetScores().swap(allScores[oneCandidate]);
                 },
                 0,
@@ -808,6 +811,8 @@ static void CalcBestScoreLeafwise(
                 auto* ownedCtr = fold->GetOwnedCtrs(proj);
                 if (ownedCtr && ownedCtr->Data.at(proj).Feature.empty()) {
                     ComputeOnlineCTRs(data, *fold, proj, ctx, ownedCtr);
+                } else if (ownedCtr) {
+                    ownedCtr->Touch(proj);
                 }
             }
             const int maxBucketCount = statsForSubtractionTrick.GetMaxBucketCount();
@@ -1107,6 +1112,8 @@ static void ProcessCtrSplit(
         if (ctx->UseTreeLevelCaching()) {
             DropStatsForProjection(*fold, *ctx, proj, &ctx->PrevTreeLevelStats);
         }
+    } else if (ownedCtr) {
+        ownedCtr->Touch(proj);
     }
 }
 

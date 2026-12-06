@@ -19,11 +19,13 @@
 #include <util/generic/fwd.h>
 #include <util/generic/hash.h>
 #include <util/generic/maybe.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/ptr.h>
 #include <util/generic/utility.h>
 #include <util/system/types.h>
 #include <util/system/yassert.h>
 
+#include <atomic>
 #include <functional>
 
 
@@ -81,6 +83,7 @@ struct IOnlineCtrProjectionDataWriter {
 struct TOnlineCtrPerProjectionData {
     NCB::TOnlineCtrUniqValuesCounts UniqValuesCounts;
     TVector<TArray2D<TVector<ui8>>> Feature; // Feature[ctrIdx][targetBorderIdx][priorIdx][docIdx]
+    ui64 LastUsed = 0; // value of TOwnedOnlineCtr::UsageClock when this projection was last computed or read
 };
 
 
@@ -89,7 +92,40 @@ public:
     THashMap<TProjection, TOnlineCtrPerProjectionData> Data;
     TVector<NCB::TIndexRange<size_t>> DatasetsObjectRanges;
 
+private:
+    std::atomic<ui64> UsageClock{0};
+
 public:
+    // mark a projection as just used; safe to call concurrently for different projections
+    void Touch(const TProjection& projection) {
+        Data.at(projection).LastUsed = ++UsageClock;
+    }
+
+    /* Drop computed projections, least recently used first, until at most maxProjections remain and at
+     * least bytesToFree bytes have been released. Returns the number of bytes released.
+     */
+    size_t EvictLeastRecentlyUsed(size_t maxProjections, size_t bytesToFree) {
+        TVector<std::pair<ui64, const TProjection*>> computed;
+        for (const auto& projectionAndData : Data) {
+            if (!projectionAndData.second.Feature.empty()) {
+                computed.emplace_back(projectionAndData.second.LastUsed, &projectionAndData.first);
+            }
+        }
+        Sort(computed.begin(), computed.end());
+        size_t freed = 0;
+        size_t remaining = computed.size();
+        for (const auto& lastUsedAndProjection : computed) {
+            if (remaining <= maxProjections && freed >= bytesToFree) {
+                break;
+            }
+            auto& projectionData = Data.at(*lastUsedAndProjection.second);
+            freed += GetProjectionDataSize(projectionData);
+            projectionData.Feature.clear();
+            --remaining;
+        }
+        return freed;
+    }
+
     NCB::TOnlineCtrUniqValuesCounts GetUniqValuesCounts(const TProjection& projection) const override {
         return Data.at(projection).UniqValuesCounts;
     }

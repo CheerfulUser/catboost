@@ -282,6 +282,8 @@ void TrainOneIteration(const NCB::TTrainingDataProviders& data, TLearnContext* c
                         parallelJobsData.emplace_back(
                             TLocalJobData{ &data, proj, foldPtr, ownedCtrs}
                         );
+                    } else if (ownedCtrs) {
+                        ownedCtrs->Touch(proj);
                     }
                 }
                 seenProjections.insert(proj);
