@@ -23,6 +23,8 @@
 #include <catboost/private/libs/distributed/master.h>
 #include <catboost/private/libs/distributed/worker.h>
 
+#include <util/generic/algorithm.h>
+
 
 TErrorTracker BuildErrorTracker(
     EMetricBestValue bestValueType,
@@ -257,36 +259,58 @@ void TrainOneIteration(const NCB::TTrainingDataProviders& data, TLearnContext* c
             TVector<TFold*> allFolds = trainFolds;
             allFolds.push_back(&ctx->LearnProgress->AveragingFold);
 
+            // only the (ctr, target border) columns the tree uses are expanded, for every fold
             struct TLocalJobData {
                 const NCB::TTrainingDataProviders* data;
                 TProjection Projection;
+                TVector<TCtr> UsedCtrs;
                 TFold* Fold;
                 TOwnedOnlineCtr* Ctr;
 
             public:
                 void DoTask(TLearnContext* ctx) {
-                    ComputeOnlineCTRs(*data, *Fold, Projection, ctx, Ctr);
+                    for (const auto& ctr : UsedCtrs) {
+                        EnsureOnlineCtrColumns(
+                            *data,
+                            *Fold,
+                            Projection,
+                            ctx,
+                            Ctr,
+                            ctr.CtrIdx,
+                            ctr.TargetBorderIdx,
+                            ctr.TargetBorderIdx + 1);
+                    }
                 }
             };
 
-            TVector<TLocalJobData> parallelJobsData;
-            THashSet<TProjection> seenProjections;
+            TVector<TProjection> usedProjections;
+            THashMap<TProjection, TVector<TCtr>> usedCtrsByProjection;
             for (const auto& ctr : GetUsedCtrs(bestTree)) {
-                const auto& proj = ctr.Projection;
-                if (seenProjections.contains(proj)) {
-                    continue;
+                auto& usedCtrs = usedCtrsByProjection[ctr.Projection];
+                if (usedCtrs.empty()) {
+                    usedProjections.push_back(ctr.Projection);
                 }
+                const bool isNewBorder = !AnyOf(
+                    usedCtrs.begin(),
+                    usedCtrs.end(),
+                    [&] (const TCtr& seen) {
+                        return seen.CtrIdx == ctr.CtrIdx && seen.TargetBorderIdx == ctr.TargetBorderIdx;
+                    });
+                if (isNewBorder) {
+                    usedCtrs.push_back(ctr);
+                }
+            }
+
+            TVector<TLocalJobData> parallelJobsData;
+            for (const auto& proj : usedProjections) {
                 for (auto* foldPtr : allFolds) {
                     auto* ownedCtrs = foldPtr->GetOwnedCtrs(proj);
-                    if (ownedCtrs && ownedCtrs->Data[proj].Feature.empty()) {
+                    if (ownedCtrs) {
                         parallelJobsData.emplace_back(
-                            TLocalJobData{ &data, proj, foldPtr, ownedCtrs}
+                            TLocalJobData{ &data, proj, usedCtrsByProjection.at(proj), foldPtr, ownedCtrs}
                         );
-                    } else if (ownedCtrs) {
-                        ownedCtrs->Touch(proj);
                     }
                 }
-                seenProjections.insert(proj);
             }
 
             ctx->LocalExecutor->ExecRange(

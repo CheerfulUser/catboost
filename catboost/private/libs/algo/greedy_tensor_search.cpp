@@ -578,24 +578,29 @@ static void ForEachCtrCandidate(
 }
 
 
+/* Decide, per online ctr candidate list, whether its expanded columns stay cached after scoring or are
+ * freed, and how many columns may be expanded at once while scoring a list whose columns are freed.
+ * Projections served from precomputed storage are never droppable.
+ */
 static void SelectCtrsToDropAfterCalc(
     size_t memoryLimit,
     int sampleCount,
     int threadCount,
-
-    // note: if ctrs are in precomputed storage this function should return false
-    const std::function<bool(const TProjection&)>& isInCache,
+    const std::function<bool(const TProjection&)>& isDroppable,
+    const std::function<size_t(const TProjection&)>& expandedBytesHeld,
     TCandidateList* candList) {
 
-    size_t maxMemoryForOneCtr = 0;
     size_t fullNeededMemoryForCtrs = 0;
+    size_t alreadyHeldMemory = 0;
 
     ForEachCtrCandidate(
         [&] (TCandidatesInfoList* candSubList) {
-            if (isInCache(candSubList->Candidates[0].SplitEnsemble.SplitCandidate.Ctr.Projection)) {
-                const size_t neededMem = sampleCount * candSubList->Candidates.size();
-                maxMemoryForOneCtr = Max<size_t>(neededMem, maxMemoryForOneCtr);
-                fullNeededMemoryForCtrs += neededMem;
+            candSubList->ShouldDropCtrAfterCalc = false;
+            candSubList->MaxCandidatesToExpandAtOnce = 0;
+            const auto& proj = candSubList->Candidates[0].SplitEnsemble.SplitCandidate.Ctr.Projection;
+            if (isDroppable(proj)) {
+                fullNeededMemoryForCtrs += (size_t)sampleCount * candSubList->Candidates.size();
+                alreadyHeldMemory += expandedBytesHeld(proj);
             }
         },
         candList);
@@ -603,31 +608,127 @@ static void SelectCtrsToDropAfterCalc(
     if (!fullNeededMemoryForCtrs) {
         return;
     }
-    auto currentMemoryUsage = NMemInfo::GetMemInfo().RSS;
-    if (fullNeededMemoryForCtrs + currentMemoryUsage > memoryLimit) {
-        CATBOOST_DEBUG_LOG << "Need more memory than allowed, will drop some ctrs after score calculation"
-            << Endl;
-        const float GB = (ui64)1024 * 1024 * 1024;
-        CATBOOST_DEBUG_LOG << "current rss: " << currentMemoryUsage / GB << " full needed memory: "
-            << fullNeededMemoryForCtrs / GB << Endl;
-        size_t currentNonDroppableMemory = currentMemoryUsage;
-        size_t maxMemForOtherThreadsApprox = (ui64)(threadCount - 1) * maxMemoryForOneCtr;
+    const size_t currentMemoryUsage = NMemInfo::GetMemInfo().RSS;
+    // resident memory other than the expanded columns of these projections, which are all up for decision
+    size_t nonDroppableMemory = currentMemoryUsage - Min(currentMemoryUsage, alreadyHeldMemory);
+    if (nonDroppableMemory + fullNeededMemoryForCtrs <= memoryLimit) {
+        return;
+    }
+    const float GB = (ui64)1024 * 1024 * 1024;
+    CATBOOST_DEBUG_LOG << "Need more memory than allowed, will drop some ctrs after score calculation"
+        << Endl;
+    CATBOOST_DEBUG_LOG << "current rss: " << currentMemoryUsage / GB << " full needed memory: "
+        << fullNeededMemoryForCtrs / GB << Endl;
 
-        ForEachCtrCandidate(
-            [&] (TCandidatesInfoList* candSubList) {
-                if (isInCache(candSubList->Candidates[0].SplitEnsemble.SplitCandidate.Ctr.Projection)) {
-                    const size_t neededMem = sampleCount * candSubList->Candidates.size();
-                    if (currentNonDroppableMemory + neededMem + maxMemForOtherThreadsApprox <= memoryLimit) {
-                        candSubList->ShouldDropCtrAfterCalc = false;
-                        currentNonDroppableMemory += neededMem;
-                    } else {
-                        candSubList->ShouldDropCtrAfterCalc = true;
-                    }
-                } else {
-                    candSubList->ShouldDropCtrAfterCalc = false;
-                }
-            },
-            candList);
+    // columns a scoring thread may hold while its list is being scored, at least one column
+    const size_t availableMemory = memoryLimit - Min(memoryLimit, nonDroppableMemory);
+    const size_t transientMemoryPerThread = Max<size_t>(availableMemory / Max(threadCount, 1), sampleCount);
+    const ui32 maxCandidatesToExpandAtOnce = Max<ui32>(1, transientMemoryPerThread / sampleCount);
+
+    ForEachCtrCandidate(
+        [&] (TCandidatesInfoList* candSubList) {
+            const auto& proj = candSubList->Candidates[0].SplitEnsemble.SplitCandidate.Ctr.Projection;
+            if (!isDroppable(proj)) {
+                return;
+            }
+            const size_t neededMem = (size_t)sampleCount * candSubList->Candidates.size();
+            const size_t maxMemForOtherThreadsApprox
+                = (size_t)(threadCount - 1) * Min(neededMem, transientMemoryPerThread);
+            if (nonDroppableMemory + neededMem + maxMemForOtherThreadsApprox <= memoryLimit) {
+                nonDroppableMemory += neededMem;
+            } else {
+                candSubList->ShouldDropCtrAfterCalc = true;
+                candSubList->MaxCandidatesToExpandAtOnce = maxCandidatesToExpandAtOnce;
+            }
+        },
+        candList);
+}
+
+
+static bool IsSameCtrBorder(const TCandidateInfo& lhs, const TCandidateInfo& rhs) {
+    const auto& lhsCtr = lhs.SplitEnsemble.SplitCandidate.Ctr;
+    const auto& rhsCtr = rhs.SplitEnsemble.SplitCandidate.Ctr;
+    return lhsCtr.CtrIdx == rhsCtr.CtrIdx && lhsCtr.TargetBorderIdx == rhsCtr.TargetBorderIdx;
+}
+
+/* Score the candidates of one list by calling scoreRange(begin, end) on index ranges of the list.
+ * For an online ctr list whose columns are kept, all columns are expanded once and scoreRange runs on the
+ * whole list. For a list whose columns are to be dropped, consecutive candidates are expanded, scored and
+ * released in chunks of at most candidate->MaxCandidatesToExpandAtOnce columns, never splitting the
+ * priors of one target border, so only the compact leaf indices of the projection stay cached.
+ */
+template <class TScoreRange>
+static void ScoreCandidatesWithCtrExpansion(
+    const TTrainingDataProviders& data,
+    TFold* fold,
+    TLearnContext* ctx,
+    TCandidatesInfoList* candidate,
+    TScoreRange&& scoreRange) {
+
+    const auto& candidates = candidate->Candidates;
+    const int candidateCount = candidates.ysize();
+    const auto& splitEnsemble = candidates[0].SplitEnsemble;
+    if (!splitEnsemble.IsSplitOfType(ESplitType::OnlineCtr)) {
+        scoreRange(0, candidateCount);
+        return;
+    }
+    const auto& proj = splitEnsemble.SplitCandidate.Ctr.Projection;
+    auto* ownedCtr = fold->GetOwnedCtrs(proj);
+    if (!ownedCtr) {
+        scoreRange(0, candidateCount);
+        return;
+    }
+    if (!candidate->ShouldDropCtrAfterCalc) {
+        ComputeOnlineCTRs(data, *fold, proj, ctx, ownedCtr);
+        scoreRange(0, candidateCount);
+        return;
+    }
+
+    const int maxAtOnce = candidate->MaxCandidatesToExpandAtOnce > 0
+        ? Min<int>(candidate->MaxCandidatesToExpandAtOnce, candidateCount)
+        : candidateCount;
+
+    int chunkBegin = 0;
+    while (chunkBegin < candidateCount) {
+        // a chunk ends on a (ctr, border) boundary so that all priors of a border are expanded together
+        int chunkEnd = chunkBegin;
+        while (chunkEnd < candidateCount) {
+            int groupEnd = chunkEnd + 1;
+            while (groupEnd < candidateCount && IsSameCtrBorder(candidates[groupEnd], candidates[chunkEnd])) {
+                ++groupEnd;
+            }
+            if (chunkEnd > chunkBegin && groupEnd - chunkBegin > maxAtOnce) {
+                break;
+            }
+            chunkEnd = groupEnd;
+        }
+
+        // the chunk covers one contiguous border range per ctr
+        struct TBorderRange {
+            ui32 CtrIdx;
+            int BorderBegin;
+            int BorderEnd;
+        };
+        TVector<TBorderRange> ranges;
+        for (int idx = chunkBegin; idx < chunkEnd; ++idx) {
+            const auto& ctr = candidates[idx].SplitEnsemble.SplitCandidate.Ctr;
+            if (ranges.empty() || ranges.back().CtrIdx != ctr.CtrIdx) {
+                ranges.push_back({ctr.CtrIdx, (int)ctr.TargetBorderIdx, (int)ctr.TargetBorderIdx + 1});
+            } else {
+                ranges.back().BorderBegin = Min<int>(ranges.back().BorderBegin, ctr.TargetBorderIdx);
+                ranges.back().BorderEnd = Max<int>(ranges.back().BorderEnd, ctr.TargetBorderIdx + 1);
+            }
+        }
+        for (const auto& range : ranges) {
+            EnsureOnlineCtrColumns(data, *fold, proj, ctx, ownedCtr, range.CtrIdx, range.BorderBegin, range.BorderEnd);
+        }
+
+        scoreRange(chunkBegin, chunkEnd);
+
+        for (const auto& range : ranges) {
+            ReleaseOnlineCtrColumns(ownedCtr, proj, range.CtrIdx, range.BorderBegin, range.BorderEnd);
+        }
+        chunkBegin = chunkEnd;
     }
 }
 
@@ -667,20 +768,8 @@ static void CalcBestScore(
 
             auto& candidate = candList[tasks[taskIdx].second];
 
-            const auto& splitEnsemble = candidate.Candidates[0].SplitEnsemble;
-
-            if (splitEnsemble.IsSplitOfType(ESplitType::OnlineCtr)) {
-                const auto& proj = splitEnsemble.SplitCandidate.Ctr.Projection;
-                auto* ownedCtr = fold->GetOwnedCtrs(proj);
-                if (ownedCtr && ownedCtr->Data.at(proj).Feature.empty()) {
-                    ComputeOnlineCTRs(data, *fold, proj, ctx, ownedCtr);
-                } else if (ownedCtr) {
-                    ownedCtr->Touch(proj);
-                }
-            }
             TVector<TVector<double>> allScores(candidate.Candidates.size());
-            ctx->LocalExecutor->ExecRange(
-                [&](int oneCandidate) {
+            const auto scoreOneCandidate = [&](int oneCandidate) {
                     THolder<IScoreCalcer> scoreCalcer;
                     if (IsPairwiseScoring(ctx->Params.LossFunctionDescription->GetLossFunction())) {
                         scoreCalcer.Reset(new TPairwiseScoreCalcer);
@@ -710,14 +799,19 @@ static void CalcBestScore(
                         scoreCalcer.Get(),
                         &ctx->ScratchCache);
                     scoreCalcer->GetScores().swap(allScores[oneCandidate]);
-                },
-                0,
-                candidate.Candidates.ysize(),
-                NPar::TLocalExecutor::WAIT_COMPLETE);
-
-            if (splitEnsemble.IsSplitOfType(ESplitType::OnlineCtr) && candidate.ShouldDropCtrAfterCalc) {
-                fold->ClearCtrDataForProjectionIfOwned(splitEnsemble.SplitCandidate.Ctr.Projection);
-            }
+            };
+            ScoreCandidatesWithCtrExpansion(
+                data,
+                fold,
+                ctx,
+                &candidate,
+                [&] (int begin, int end) {
+                    ctx->LocalExecutor->ExecRange(
+                        scoreOneCandidate,
+                        begin,
+                        end,
+                        NPar::TLocalExecutor::WAIT_COMPLETE);
+                });
 
             SetBestScore(
                 randSeed + taskIdx,
@@ -803,30 +897,44 @@ static void CalcBestScoreLeafwise(
 
             auto& candidate = candList[tasks[taskIdx].second];
 
-            const auto& splitEnsemble = candidate.Candidates[0].SplitEnsemble;
-
-            // Calc online ctr if needed
-            if (splitEnsemble.IsSplitOfType(ESplitType::OnlineCtr)) {
-                const auto& proj = splitEnsemble.SplitCandidate.Ctr.Projection;
-                auto* ownedCtr = fold->GetOwnedCtrs(proj);
-                if (ownedCtr && ownedCtr->Data.at(proj).Feature.empty()) {
-                    ComputeOnlineCTRs(data, *fold, proj, ctx, ownedCtr);
-                } else if (ownedCtr) {
-                    ownedCtr->Touch(proj);
-                }
-            }
             const int maxBucketCount = statsForSubtractionTrick.GetMaxBucketCount();
             const int maxSplitEnsembles = statsForSubtractionTrick.GetMaxSplitEnsembles();
             const size_t statsSize = maxBucketCount * maxSplitEnsembles;
 
-            const auto candidateScores = CalcScoresForOneCandidate(
-                *candidatesContext.LearnData,
-                candidate,
-                ctx->SampledDocs,
-                *fold,
-                leafs,
-                statsForSubtractionTrick.MakeSlice(taskIdx, statsSize),
-                ctx);
+            TVector<TVector<double>> candidateScores(candidate.Candidates.size());
+            ScoreCandidatesWithCtrExpansion(
+                data,
+                fold,
+                ctx,
+                &candidate,
+                [&] (int begin, int end) {
+                    if (begin == 0 && end == candidate.Candidates.ysize()) {
+                        candidateScores = CalcScoresForOneCandidate(
+                            *candidatesContext.LearnData,
+                            candidate,
+                            ctx->SampledDocs,
+                            *fold,
+                            leafs,
+                            statsForSubtractionTrick.MakeSlice(taskIdx, statsSize),
+                            ctx);
+                        return;
+                    }
+                    TCandidatesInfoList chunk;
+                    chunk.Candidates.assign(
+                        candidate.Candidates.begin() + begin,
+                        candidate.Candidates.begin() + end);
+                    auto chunkScores = CalcScoresForOneCandidate(
+                        *candidatesContext.LearnData,
+                        chunk,
+                        ctx->SampledDocs,
+                        *fold,
+                        leafs,
+                        statsForSubtractionTrick.MakeSlice(taskIdx, statsSize),
+                        ctx);
+                    for (int idx = begin; idx < end; ++idx) {
+                        candidateScores[idx] = std::move(chunkScores[idx - begin]);
+                    }
+                });
 
             SetBestScore(
                 randSeed + taskIdx,
@@ -845,9 +953,6 @@ static void CalcBestScoreLeafwise(
                 &candidate.Candidates
             );
 
-            if (splitEnsemble.IsSplitOfType(ESplitType::OnlineCtr) && candidate.ShouldDropCtrAfterCalc) {
-                fold->ClearCtrDataForProjectionIfOwned(splitEnsemble.SplitCandidate.Ctr.Projection);
-            }
         },
         0,
         tasks.ysize(),
@@ -1013,10 +1118,14 @@ static TCandidatesContext SelectDatasetFeaturesForScoring(
                 &candidatesContext.CandidateList);
         }
 
-        const auto isInCache =
+        const auto isDroppable =
             [fold](const TProjection& proj) -> bool {
+                return fold->GetOwnedCtrs(proj) != nullptr;
+            };
+        const auto expandedBytesHeld =
+            [fold](const TProjection& proj) -> size_t {
                 auto* ownedCtr = fold->GetOwnedCtrs(proj);
-                return ownedCtr && !ownedCtr->Data[proj].Feature.empty();
+                return ownedCtr ? ownedCtr->GetExpandedDataSize(proj) : 0;
             };
         const auto cpuUsedRamLimit = GetEffectiveCpuRamLimit(
             ParseMemorySizeDescription(ctx->Params.SystemOptions->CpuUsedRamLimit.Get()));
@@ -1025,7 +1134,8 @@ static TCandidatesContext SelectDatasetFeaturesForScoring(
             cpuUsedRamLimit,
             learnSampleCount + testSampleCount,
             ctx->Params.SystemOptions->NumThreads,
-            isInCache,
+            isDroppable,
+            expandedBytesHeld,
             &candidatesContext.CandidateList);
     }
 
@@ -1107,13 +1217,12 @@ static void ProcessCtrSplit(
 
     const auto& proj = bestSplit.Ctr.Projection;
     auto* ownedCtr = fold->GetOwnedCtrs(proj);
-    if (ownedCtr && ownedCtr->Data[proj].Feature.empty()) {
-        ComputeOnlineCTRs(data, *fold, proj, ctx, ownedCtr);
-        if (ctx->UseTreeLevelCaching()) {
+    if (ownedCtr) {
+        const bool hadColumns = ownedCtr->Data[proj].HasExpandedColumns(ctr.CtrIdx, ctr.TargetBorderIdx);
+        EnsureOnlineCtrColumns(data, *fold, proj, ctx, ownedCtr, ctr.CtrIdx, ctr.TargetBorderIdx, ctr.TargetBorderIdx + 1);
+        if (!hadColumns && ctx->UseTreeLevelCaching()) {
             DropStatsForProjection(*fold, *ctx, proj, &ctx->PrevTreeLevelStats);
         }
-    } else if (ownedCtr) {
-        ownedCtr->Touch(proj);
     }
 }
 

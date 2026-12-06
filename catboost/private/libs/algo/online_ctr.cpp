@@ -32,7 +32,7 @@ using namespace NCB;
 void TOwnedOnlineCtr::DropEmptyData() {
     TVector<TProjection> emptyProjections;
     for (auto& projCtr : Data) {
-        if (projCtr.second.Feature.empty()) {
+        if (projCtr.second.IsEmpty()) {
             emptyProjections.emplace_back(projCtr.first);
         }
     }
@@ -66,88 +66,19 @@ TConstArrayRef<ui8> TPrecomputedOnlineCtr::GetData(const TCtr& ctr, ui32 dataset
     return TConstArrayRef<ui8>(*arraySubset.GetSrc(), dataProvider.GetObjectCount());
 }
 
-namespace {
-struct TBucketsView {
-    size_t MaxElem = 0;
-    size_t BorderCount = 0;
-    TAtomicSharedPtr<TVector<ui8>> DataPtr;
-    TArrayRef<int> Data;
-    TArrayRef<int> BucketData;
-    NCB::TScratchCache& ScratchCacheRef;
-
-public:
-    TBucketsView(size_t maxElem, size_t borderCount, NCB::TScratchCache* scratchCache)
-        : MaxElem(maxElem)
-        , BorderCount(borderCount)
-        , DataPtr(scratchCache->GetScratchBlob())
-        , ScratchCacheRef(*scratchCache)
-    {
-        Data = PrepareScratchBlob<int>(MaxElem * (BorderCount + 1), DataPtr.Get());
-        BucketData = MakeArrayRef<int>(Data.data() + MaxElem, MaxElem * BorderCount);
-    }
-    ~TBucketsView() {
-        ScratchCacheRef.ReleaseScratchBlob(DataPtr);
-    }
-    inline int& GetTotal(size_t i) {
-        Y_ASSERT(i < MaxElem);
-        return Data[i];
-    }
-    inline TArrayRef<int> GetBorders(size_t i) {
-        Y_ASSERT(i < MaxElem);
-        return TArrayRef<int>(BucketData.data() + BorderCount * i, BorderCount);
-    }
-};
-}
-
-void CalcNormalization(const TVector<float>& priors, TVector<float>* shift, TVector<float>* norm) {
-    shift->yresize(priors.size());
-    norm->yresize(priors.size());
-    for (int i = 0; i < priors.ysize(); ++i) {
-        float prior = priors[i];
-        float left = Min(0.0f, prior);
-        float right = Max(1.0f, prior);
-        (*shift)[i] = -left;
-        (*norm)[i] = (right - left);
-    }
-}
-
-
-static void UpdateGoodCount(int curCount, ECtrType ctrType, int* goodCount) {
-    if (ctrType == ECtrType::Buckets) {
-        *goodCount = curCount;
-    } else {
-        *goodCount -= curCount;
-    }
-}
-
-namespace {
-    // Blocked 2-stage calculation director
-    class TBlockedCalcer {
-    public:
-        explicit TBlockedCalcer(int blockSize)
-            : BlockSize(blockSize) {
-        }
-        template <typename TCalc1, typename TCalc2>
-        void Calc(TCalc1 calc1, TCalc2 calc2, int datasetIdx, int docCount) {
-            for (int blockStart = 0; blockStart < docCount; blockStart += BlockSize) {
-                const int nextBlockStart = Min<int>(docCount, blockStart + BlockSize);
-                calc1(blockStart, nextBlockStart, datasetIdx);
-                calc2(blockStart, nextBlockStart, datasetIdx);
-            }
-        }
-
-    private:
-        const int BlockSize;
-    };
-}
-
-static void CalcOnlineCTRClasses(
+/* Quantized ctr values of a Borders or Buckets ctr for target borders [borderBegin, borderEnd) of a
+ * target with more than two classes. Per leaf a running total and, per border in the range, a running count
+ * of the earlier learn objects whose class is at most that border (Borders) or equals it (Buckets) are kept,
+ * so the pass depends only on the borders requested and the result for a border does not depend on the
+ * range it was expanded with.
+ */
+static void CalcOnlineCTRClassesRange(
     const TVector<size_t>& testOffsets,
-    TConstArrayRef<ui64> enumeratedCatFeatures,
+    TConstArrayRef<ui32> leafIndices,
     size_t leafCount,
     const TVector<int>& permutedTargetClass,
-    int targetClassesCount,
-    int targetBorderCount,
+    int borderBegin,
+    int borderEnd,
     const TVector<float>& priors,
     int ctrBorderCount,
     ECtrType ctrType,
@@ -155,48 +86,65 @@ static void CalcOnlineCTRClasses(
     NCB::TScratchCache* scratchCache,
     IOnlineCtrProjectionDataWriter* writer) {
 
+    Y_ASSERT(borderBegin < borderEnd);
+    const int rangeBorderCount = borderEnd - borderBegin;
+    const bool isBuckets = (ctrType == ECtrType::Buckets);
+
     TVector<float> shift;
     TVector<float> norm;
     CalcNormalization(priors, &shift, &norm);
 
+    // per leaf: the total count followed by one count per border in the range
+    const size_t countsPerLeaf = rangeBorderCount + 1;
+    auto countsPtr = scratchCache->GetScratchBlob();
+    Y_DEFER { scratchCache->ReleaseScratchBlob(countsPtr); };
+    auto counts = PrepareScratchBlob<int>(leafCount * countsPerLeaf, countsPtr.Get());
+
     /* Each block writes one contiguous run per (border, prior) output column, so larger blocks mean longer
-     * sequential writes. The per-block count buffer is targetBorderCount * blockSize ints; keep it within
+     * sequential writes. The per-block count buffer is rangeBorderCount * blockSize ints; keep it within
      * a fixed byte budget that fits the L2 cache and never below the minimum block.
      */
     constexpr int goodCountBufferByteBudget = 1 << 20;
     constexpr int minBlockSize = 128;
-    const int blockSize = Max(minBlockSize, goodCountBufferByteBudget / (targetBorderCount * (int)sizeof(int)));
+    const int blockSize = Max(minBlockSize, goodCountBufferByteBudget / (rangeBorderCount * (int)sizeof(int)));
     TVector<int> totalCountByDoc(blockSize);
-    TVector<TVector<int>> goodCountByBorderByDoc(targetBorderCount, TVector<int>(blockSize));
-    TBucketsView bv(leafCount, targetClassesCount, scratchCache);
+    TVector<TVector<int>> goodCountByBorderByDoc(rangeBorderCount, TVector<int>(blockSize));
 
     auto calcGoodCounts = [&](int blockStart, int nextBlockStart, int datasetIdx) {
-        auto docOffset = datasetIdx ? testOffsets[datasetIdx - 1] : 0;
+        const size_t docOffset = datasetIdx ? testOffsets[datasetIdx - 1] : 0;
         for (int docId = blockStart; docId < nextBlockStart; ++docId) {
-            const auto elemId = enumeratedCatFeatures[docOffset + docId];
-
-            int goodCount = totalCountByDoc[docId - blockStart] = bv.GetTotal(elemId);
-            auto bordersData = bv.GetBorders(elemId);
-            for (int border = 0; border < targetBorderCount; ++border) {
-                UpdateGoodCount(bordersData[border], ctrType, &goodCount);
-                goodCountByBorderByDoc[border][docId - blockStart] = goodCount;
+            int* leafCounts = counts.data() + leafIndices[docOffset + docId] * countsPerLeaf;
+            const int total = leafCounts[0];
+            totalCountByDoc[docId - blockStart] = total;
+            for (int k = 0; k < rangeBorderCount; ++k) {
+                goodCountByBorderByDoc[k][docId - blockStart] = isBuckets ? leafCounts[1 + k] : total - leafCounts[1 + k];
             }
 
             if (datasetIdx == 0) {
-                ++bordersData[permutedTargetClass[docId]];
-                ++bv.GetTotal(elemId);
+                const int targetClass = permutedTargetClass[docId];
+                ++leafCounts[0];
+                if (isBuckets) {
+                    const int k = targetClass - borderBegin;
+                    if (k >= 0 && k < rangeBorderCount) {
+                        ++leafCounts[1 + k];
+                    }
+                } else {
+                    for (int k = Max(0, targetClass - borderBegin); k < rangeBorderCount; ++k) {
+                        ++leafCounts[1 + k];
+                    }
+                }
             }
         }
     };
 
     auto calcCTRs = [&](int blockStart, int nextBlockStart, int datasetIdx) {
-        for (int border = 0; border < targetBorderCount; ++border) {
+        for (int k = 0; k < rangeBorderCount; ++k) {
             for (int prior = 0; prior < priors.ysize(); ++prior) {
                 const float priorX = priors[prior];
                 const float shiftX = shift[prior];
                 const float normX = norm[prior];
-                const int* goodCountData = goodCountByBorderByDoc[border].data();
-                ui8* featureData = writer->GetDataBuffer(ctrIdx, border, prior, datasetIdx).data();
+                const int* goodCountData = goodCountByBorderByDoc[k].data();
+                ui8* featureData = writer->GetDataBuffer(ctrIdx, borderBegin + k, prior, datasetIdx).data();
                 for (int docId = blockStart; docId < nextBlockStart; ++docId) {
                     featureData[docId] = CalcCTR(
                         goodCountData[docId - blockStart],
@@ -221,7 +169,7 @@ static void CalcOnlineCTRClasses(
 
 static void CalcStatsForEachBlock(
     const NPar::ILocalExecutor::TExecRangeParams& ctrParallelizationParams,
-    TConstArrayRef<ui64> enumeratedCatFeatures,
+    TConstArrayRef<ui32> enumeratedCatFeatures,
     TConstArrayRef<int> permutedTargetClass,
     NPar::ILocalExecutor* localExecutor,
     TArrayRef<TVector<TCtrHistory>> perBlockCtrs
@@ -275,7 +223,7 @@ static void SumCtrsFromBlocks(
 
 static void CalcQuantizedCtrs(
     const NPar::ILocalExecutor::TExecRangeParams& ctrParallelizationParams,
-    TConstArrayRef<ui64> enumeratedCatFeatures,
+    TConstArrayRef<ui32> enumeratedCatFeatures,
     TConstArrayRef<int> permutedTargetClass,
     TConstArrayRef<float> priors,
     TConstArrayRef<float> shifts,
@@ -348,7 +296,7 @@ static void CalcQuantizedCtrs(
 
 static void CalcOnlineCTRSimple(
     const TVector<size_t>& testOffsets,
-    TConstArrayRef<ui64> enumeratedCatFeatures,
+    TConstArrayRef<ui32> enumeratedCatFeatures,
     size_t uniqueValuesCount,
     const TVector<int>& permutedTargetClass,
     const TVector<float>& priors,
@@ -441,7 +389,7 @@ static void CalcOnlineCTRSimple(
 
 static void CalcOnlineCTRMean(
     const TVector<size_t>& testOffsets,
-    TConstArrayRef<ui64> enumeratedCatFeatures,
+    TConstArrayRef<ui32> enumeratedCatFeatures,
     size_t leafCount,
     const TVector<int>& permutedTargetClass,
     int targetBorderCount,
@@ -508,7 +456,7 @@ static void CalcOnlineCTRMean(
 static void CalcOnlineCTRCounter(
     const TVector<size_t>& testOffsets,
     const TVector<int>& counterCTRTotal,
-    TConstArrayRef<ui64> enumeratedCatFeatures,
+    TConstArrayRef<ui32> enumeratedCatFeatures,
     int denominator,
     const TVector<float>& priors,
     int ctrBorderCount,
@@ -602,22 +550,20 @@ static void CopyCatColumnToHash(
 }
 
 
-void ComputeOnlineCTRs(
+/* Hash the projection over learn and test objects, reindex the hashes to dense leaf ids and store them as
+ * the compact tier of dst, together with the per-leaf totals a Counter ctr needs. No columns are expanded.
+ */
+static void ComputeOnlineCtrLeafIndices(
     const TTrainingDataProviders& data,
     const TProjection& proj,
-    const TCtrHelper& ctrHelper,
+    const TVector<TCtrInfo>& ctrInfo,
     const NCB::TFeaturesArraySubsetIndexing& foldLearnPermutationFeaturesSubset,
-    const TVector<TVector<int>>& foldLearnTargetClass,
-    const TVector<int>& foldTargetClassesCount,
     const NCatboostOptions::TCatFeatureParams& catFeatureParams,
     NPar::ILocalExecutor* localExecutor,
     NCB::TScratchCache* scratchCache,
-    IOnlineCtrProjectionDataWriter* writer) {
+    TOnlineCtrPerProjectionData* dst) {
 
-    const auto& ctrInfo = ctrHelper.GetCtrInfo(proj);
-    writer->AllocateData(ctrInfo.size());
     size_t learnSampleCount = data.Learn->GetObjectCount();
-    const TVector<size_t>& testOffsets = data.CalcTestOffsets();
     size_t totalSampleCount = learnSampleCount + data.GetTestSampleCount();
 
     const auto& quantizedFeaturesInfo = *data.Learn->ObjectsData->GetQuantizedFeaturesInfo();
@@ -732,77 +678,101 @@ void ComputeOnlineCTRs(
         CountOnlineCTRTotal(hashArr, sampleCount, &counterCTRTotal);
         counterCTRDenominator = *MaxElement(counterCTRTotal.begin(), counterCTRTotal.end());
     }
-    writer->SetUniqValuesCounts(uniqValuesCounts);
 
-    localExecutor->ExecRange(
-        [&] (ui32 ctrIdx) {
-            const ECtrType ctrType = ctrInfo[ctrIdx].Type;
-            const ui32 classifierId = ctrInfo[ctrIdx].TargetClassifierIdx;
-            int targetClassesCount = foldTargetClassesCount[classifierId];
+    dst->LeafIndices.yresize(totalSampleCount);
+    ui32* leafIndicesData = dst->LeafIndices.data();
+    for (size_t docIdx = 0; docIdx < totalSampleCount; ++docIdx) {
+        leafIndicesData[docIdx] = static_cast<ui32>(hashArr[docIdx]);
+    }
+    dst->LeafCount = SafeIntegerCast<ui32>(leafCount);
+    dst->UniqValuesCounts = uniqValuesCounts;
+    dst->CounterTotal = std::move(counterCTRTotal);
+    dst->CounterDenominator = counterCTRDenominator;
+}
 
-            const ui32 targetBorderCount = GetTargetBorderCount(ctrInfo[ctrIdx], targetClassesCount);
-            const ui32 ctrBorderCount = ctrInfo[ctrIdx].BorderCount;
-            const auto& priors = ctrInfo[ctrIdx].Priors;
-            writer->AllocateCtrData(ctrIdx, targetBorderCount, priors.size());
 
-            if (ctrType == ECtrType::Borders && targetClassesCount == SIMPLE_CLASSES_COUNT) {
-                CalcOnlineCTRSimple(
-                    testOffsets,
-                    hashArr,
-                    leafCount,
-                    foldLearnTargetClass[classifierId],
-                    priors,
-                    ctrBorderCount,
-                    ctrIdx,
-                    localExecutor,
-                    scratchCache,
-                    writer);
+/* Expand the quantized columns of ctr ctrIdx for target borders [borderBegin, borderEnd), all priors, from
+ * the compact tier of src into writer.
+ */
+static void ExpandOnlineCtrColumns(
+    const TTrainingDataProviders& data,
+    const TVector<TCtrInfo>& ctrInfo,
+    const TVector<TVector<int>>& foldLearnTargetClass,
+    const TVector<int>& foldTargetClassesCount,
+    ui32 ctrIdx,
+    int borderBegin,
+    int borderEnd,
+    NPar::ILocalExecutor* localExecutor,
+    NCB::TScratchCache* scratchCache,
+    const TOnlineCtrPerProjectionData& src,
+    IOnlineCtrProjectionDataWriter* writer) {
 
-            } else if (ctrType == ECtrType::BinarizedTargetMeanValue) {
-                CalcOnlineCTRMean(
-                    testOffsets,
-                    hashArr,
-                    leafCount,
-                    foldLearnTargetClass[classifierId],
-                    targetClassesCount - 1,
-                    priors,
-                    ctrBorderCount,
-                    ctrIdx,
-                    scratchCache,
-                    writer);
+    const TVector<size_t>& testOffsets = data.CalcTestOffsets();
+    TConstArrayRef<ui32> leafIndices = src.LeafIndices;
+    const size_t leafCount = src.LeafCount;
 
-            } else if (ctrType == ECtrType::Buckets ||
-                    (ctrType == ECtrType::Borders && targetClassesCount > SIMPLE_CLASSES_COUNT)) {
-                CalcOnlineCTRClasses(
-                    testOffsets,
-                    hashArr,
-                    leafCount,
-                    foldLearnTargetClass[classifierId],
-                    targetClassesCount,
-                    GetTargetBorderCount(ctrInfo[ctrIdx], targetClassesCount),
-                    priors,
-                    ctrBorderCount,
-                    ctrType,
-                    ctrIdx,
-                    scratchCache,
-                    writer);
-            } else {
-                Y_ASSERT(ctrType == ECtrType::Counter);
-                CalcOnlineCTRCounter(
-                    testOffsets,
-                    counterCTRTotal,
-                    hashArr,
-                    counterCTRDenominator,
-                    priors,
-                    ctrBorderCount,
-                    ctrIdx,
-                    scratchCache,
-                    writer);
-            }
-        },
-        0,
-        ctrInfo.ysize(),
-        NPar::TLocalExecutor::WAIT_COMPLETE);
+    const ECtrType ctrType = ctrInfo[ctrIdx].Type;
+    const ui32 classifierId = ctrInfo[ctrIdx].TargetClassifierIdx;
+    const int targetClassesCount = foldTargetClassesCount[classifierId];
+    const int targetBorderCount = GetTargetBorderCount(ctrInfo[ctrIdx], targetClassesCount);
+    const ui32 ctrBorderCount = ctrInfo[ctrIdx].BorderCount;
+    const auto& priors = ctrInfo[ctrIdx].Priors;
+
+    Y_ASSERT(0 <= borderBegin && borderBegin < borderEnd && borderEnd <= targetBorderCount);
+    writer->AllocateCtrData(ctrIdx, targetBorderCount, priors.size(), borderBegin, borderEnd);
+
+    if (ctrType == ECtrType::Borders && targetClassesCount == SIMPLE_CLASSES_COUNT) {
+        CalcOnlineCTRSimple(
+            testOffsets,
+            leafIndices,
+            leafCount,
+            foldLearnTargetClass[classifierId],
+            priors,
+            ctrBorderCount,
+            ctrIdx,
+            localExecutor,
+            scratchCache,
+            writer);
+    } else if (ctrType == ECtrType::BinarizedTargetMeanValue) {
+        CalcOnlineCTRMean(
+            testOffsets,
+            leafIndices,
+            leafCount,
+            foldLearnTargetClass[classifierId],
+            targetClassesCount - 1,
+            priors,
+            ctrBorderCount,
+            ctrIdx,
+            scratchCache,
+            writer);
+    } else if (ctrType == ECtrType::Buckets ||
+            (ctrType == ECtrType::Borders && targetClassesCount > SIMPLE_CLASSES_COUNT)) {
+        CalcOnlineCTRClassesRange(
+            testOffsets,
+            leafIndices,
+            leafCount,
+            foldLearnTargetClass[classifierId],
+            borderBegin,
+            borderEnd,
+            priors,
+            ctrBorderCount,
+            ctrType,
+            ctrIdx,
+            scratchCache,
+            writer);
+    } else {
+        Y_ASSERT(ctrType == ECtrType::Counter);
+        CalcOnlineCTRCounter(
+            testOffsets,
+            src.CounterTotal,
+            leafIndices,
+            src.CounterDenominator,
+            priors,
+            ctrBorderCount,
+            ctrIdx,
+            scratchCache,
+            writer);
+    }
 }
 
 
@@ -821,17 +791,29 @@ public:
     }
 
     void AllocateData(size_t ctrCount) override {
-        Dst->Feature.resize(ctrCount);
+        if (Dst->Feature.size() < ctrCount) {
+            Dst->Feature.resize(ctrCount);
+        }
     }
 
     // call after AllocateData has been called
-    void AllocateCtrData(size_t ctrIdx, size_t targetBorderCount, size_t priorCount) override {
-        Dst->Feature[ctrIdx].SetSizes(priorCount, targetBorderCount);
+    void AllocateCtrData(
+        size_t ctrIdx,
+        size_t targetBorderCount,
+        size_t priorCount,
+        size_t borderBegin,
+        size_t borderEnd) override {
+
+        auto& ctrData = Dst->Feature[ctrIdx];
+        // SetSizes drops every column, so size the array once and keep the columns of other borders
+        if (ctrData.GetXSize() != priorCount || ctrData.GetYSize() != targetBorderCount) {
+            ctrData.SetSizes(priorCount, targetBorderCount);
+        }
         if (!DatasetsObjectRanges.empty()) {
             auto totalSampleCount = DatasetsObjectRanges.back().End;
-            for (auto targetBorderIdx : xrange(targetBorderCount)) {
+            for (auto targetBorderIdx : xrange(borderBegin, borderEnd)) {
                 for (auto priorIdx : xrange(priorCount)) {
-                    Dst->Feature[ctrIdx][targetBorderIdx][priorIdx].yresize(totalSampleCount);
+                    ctrData[targetBorderIdx][priorIdx].yresize(totalSampleCount);
                 }
             }
         }
@@ -851,6 +833,104 @@ private:
 };
 
 
+void EnsureOnlineCtrLeafIndices(
+    const TTrainingDataProviders& data,
+    const TFold& fold,
+    const TProjection& proj,
+    TLearnContext* ctx,
+    TOwnedOnlineCtr* onlineCtrStorage) {
+
+    auto& projectionData = onlineCtrStorage->Data[proj];
+    if (projectionData.HasLeafIndices()) {
+        return;
+    }
+    ComputeOnlineCtrLeafIndices(
+        data,
+        proj,
+        ctx->CtrsHelper.GetCtrInfo(proj),
+        fold.LearnPermutationFeaturesSubset,
+        ctx->Params.CatFeatureParams.Get(),
+        ctx->LocalExecutor,
+        &ctx->ScratchCache,
+        &projectionData);
+}
+
+// expand every run of not yet expanded borders of ctrIdx within [borderBegin, borderEnd)
+static void ExpandMissingOnlineCtrColumns(
+    const TTrainingDataProviders& data,
+    const TFold& fold,
+    TLearnContext* ctx,
+    TOwnedOnlineCtr* onlineCtrStorage,
+    const TVector<TCtrInfo>& ctrInfo,
+    TOnlineCtrPerProjectionData* projectionData,
+    ui32 ctrIdx,
+    int borderBegin,
+    int borderEnd) {
+
+    const int targetBorderCount = GetTargetBorderCount(
+        ctrInfo[ctrIdx],
+        fold.TargetClassesCount[ctrInfo[ctrIdx].TargetClassifierIdx]);
+    if (borderEnd < 0 || borderEnd > targetBorderCount) {
+        borderEnd = targetBorderCount;
+    }
+    borderBegin = Max(0, borderBegin);
+
+    TOnlineCtrPerProjectionDataWriter writer(onlineCtrStorage->DatasetsObjectRanges, projectionData);
+    int runBegin = borderBegin;
+    while (runBegin < borderEnd) {
+        if (projectionData->HasExpandedColumns(ctrIdx, runBegin)) {
+            ++runBegin;
+            continue;
+        }
+        int runEnd = runBegin + 1;
+        while (runEnd < borderEnd && !projectionData->HasExpandedColumns(ctrIdx, runEnd)) {
+            ++runEnd;
+        }
+        ExpandOnlineCtrColumns(
+            data,
+            ctrInfo,
+            fold.LearnTargetClass,
+            fold.TargetClassesCount,
+            ctrIdx,
+            runBegin,
+            runEnd,
+            ctx->LocalExecutor,
+            &ctx->ScratchCache,
+            *projectionData,
+            &writer);
+        runBegin = runEnd;
+    }
+}
+
+void EnsureOnlineCtrColumns(
+    const TTrainingDataProviders& data,
+    const TFold& fold,
+    const TProjection& proj,
+    TLearnContext* ctx,
+    TOwnedOnlineCtr* onlineCtrStorage,
+    ui32 ctrIdx,
+    int borderBegin,
+    int borderEnd) {
+
+    EnsureOnlineCtrLeafIndices(data, fold, proj, ctx, onlineCtrStorage);
+    auto& projectionData = onlineCtrStorage->Data.at(proj);
+    const auto& ctrInfo = ctx->CtrsHelper.GetCtrInfo(proj);
+    if (projectionData.Feature.size() < ctrInfo.size()) {
+        projectionData.Feature.resize(ctrInfo.size());
+    }
+    ExpandMissingOnlineCtrColumns(
+        data,
+        fold,
+        ctx,
+        onlineCtrStorage,
+        ctrInfo,
+        &projectionData,
+        ctrIdx,
+        borderBegin,
+        borderEnd);
+    onlineCtrStorage->Touch(proj);
+}
+
 void ComputeOnlineCTRs(
     const TTrainingDataProviders& data,
     const TFold& fold,
@@ -858,24 +938,49 @@ void ComputeOnlineCTRs(
     TLearnContext* ctx,
     TOwnedOnlineCtr* onlineCtrStorage) {
 
-    TOnlineCtrPerProjectionDataWriter onlineCtrWriter(
-        onlineCtrStorage->DatasetsObjectRanges,
-        &(onlineCtrStorage->Data[proj])
-    );
-
-    ComputeOnlineCTRs(
-        data,
-        proj,
-        ctx->CtrsHelper,
-        fold.LearnPermutationFeaturesSubset,
-        fold.LearnTargetClass,
-        fold.TargetClassesCount,
-        ctx->Params.CatFeatureParams.Get(),
-        ctx->LocalExecutor,
-        &ctx->ScratchCache,
-        &onlineCtrWriter
-    );
+    EnsureOnlineCtrLeafIndices(data, fold, proj, ctx, onlineCtrStorage);
+    auto& projectionData = onlineCtrStorage->Data.at(proj);
+    const auto& ctrInfo = ctx->CtrsHelper.GetCtrInfo(proj);
+    if (projectionData.Feature.size() < ctrInfo.size()) {
+        projectionData.Feature.resize(ctrInfo.size());
+    }
+    ctx->LocalExecutor->ExecRange(
+        [&] (int ctrIdx) {
+            ExpandMissingOnlineCtrColumns(
+                data,
+                fold,
+                ctx,
+                onlineCtrStorage,
+                ctrInfo,
+                &projectionData,
+                ctrIdx,
+                /*borderBegin*/ 0,
+                /*borderEnd*/ -1);
+        },
+        0,
+        ctrInfo.ysize(),
+        NPar::TLocalExecutor::WAIT_COMPLETE);
     onlineCtrStorage->Touch(proj);
+}
+
+void ReleaseOnlineCtrColumns(
+    TOwnedOnlineCtr* onlineCtrStorage,
+    const TProjection& proj,
+    ui32 ctrIdx,
+    int borderBegin,
+    int borderEnd) {
+
+    auto& projectionData = onlineCtrStorage->Data.at(proj);
+    if (ctrIdx >= projectionData.Feature.size()) {
+        return;
+    }
+    auto& ctrData = projectionData.Feature[ctrIdx];
+    const int lastBorder = Min<int>(borderEnd, ctrData.GetYSize());
+    for (int targetBorderIdx = Max(0, borderBegin); targetBorderIdx < lastBorder; ++targetBorderIdx) {
+        for (size_t priorIdx = 0; priorIdx < ctrData.GetXSize(); ++priorIdx) {
+            TVector<ui8>().swap(ctrData[targetBorderIdx][priorIdx]);
+        }
+    }
 }
 
 void CalcFinalCtrsImpl(

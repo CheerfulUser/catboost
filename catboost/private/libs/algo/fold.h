@@ -74,10 +74,11 @@ public:
         return (proj.HasSingleFeature() ? OwnedOnlineSingleCtrs : OwnedOnlineCtrs);
     }
 
+    // frees the expanded ctr columns of a projection; its compact tier stays cached
     void ClearCtrDataForProjectionIfOwned(const TProjection& proj) {
         auto* ownedCtr = GetOwnedCtrs(proj);
         if (ownedCtr) {
-            ownedCtr->Data.at(proj).Feature.clear();
+            ownedCtr->Data.at(proj).ClearExpandedColumns();
         }
     }
 

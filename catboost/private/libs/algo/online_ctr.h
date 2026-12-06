@@ -72,18 +72,87 @@ struct IOnlineCtrProjectionDataWriter {
     virtual void AllocateData(size_t ctrCount) = 0;
 
     /* call after AllocateData has been called
+      allocates the columns of target borders [borderBegin, borderEnd) for all priors
       it must be thread-safe to call concurrently for different ctrIdx
      */
-    virtual void AllocateCtrData(size_t ctrIdx, size_t targetBorderCount, size_t priorCount) = 0;
+    virtual void AllocateCtrData(
+        size_t ctrIdx,
+        size_t targetBorderCount,
+        size_t priorCount,
+        size_t borderBegin,
+        size_t borderEnd) = 0;
 
     virtual TArrayRef<ui8> GetDataBuffer(int ctrIdx, int targetBorderIdx, int priorIdx, int datasetIdx) = 0;
 };
 
 
+/* Online ctr data of one projection in two tiers.
+ *
+ * The compact tier is the dense leaf index of every learn and test object for this projection: the
+ * hashed and reindexed combination of its categorical features. Every ctr column can be expanded from it
+ * and the per-object target classes without hashing again.
+ *
+ * The expanded tier holds the quantized ctr values that scoring and index calculation read, one byte per
+ * object per (ctr, target border, prior). A border's columns are empty until that border is expanded, so
+ * a projection with many target borders need not hold all its columns at once.
+ */
 struct TOnlineCtrPerProjectionData {
     NCB::TOnlineCtrUniqValuesCounts UniqValuesCounts;
     TVector<TArray2D<TVector<ui8>>> Feature; // Feature[ctrIdx][targetBorderIdx][priorIdx][docIdx]
+
+    TVector<ui32> LeafIndices; // [docIdx] over learn then test objects
+    ui32 LeafCount = 0;
+    TVector<int> CounterTotal; // [leafIdx], filled when the projection has a Counter ctr
+    int CounterDenominator = 0;
+
     ui64 LastUsed = 0; // value of TOwnedOnlineCtr::UsageClock when this projection was last computed or read
+
+public:
+    bool HasLeafIndices() const {
+        return !LeafIndices.empty();
+    }
+
+    bool HasExpandedColumns(size_t ctrIdx, size_t targetBorderIdx) const {
+        if (ctrIdx >= Feature.size()) {
+            return false;
+        }
+        const auto& ctrData = Feature[ctrIdx];
+        return (targetBorderIdx < ctrData.GetYSize())
+            && (ctrData.GetXSize() > 0)
+            && !ctrData[targetBorderIdx][0].empty();
+    }
+
+    bool IsEmpty() const {
+        return Feature.empty() && LeafIndices.empty();
+    }
+
+    size_t GetExpandedDataSize() const {
+        size_t size = 0;
+        for (const auto& ctrData : Feature) {
+            for (size_t borderIdx = 0; borderIdx < ctrData.GetYSize(); ++borderIdx) {
+                for (size_t priorIdx = 0; priorIdx < ctrData.GetXSize(); ++priorIdx) {
+                    size += ctrData[borderIdx][priorIdx].size();
+                }
+            }
+        }
+        return size;
+    }
+
+    size_t GetCompactDataSize() const {
+        return LeafIndices.size() * sizeof(ui32) + CounterTotal.size() * sizeof(int);
+    }
+
+    void ClearExpandedColumns() {
+        Feature.clear();
+    }
+
+    void Clear() {
+        Feature.clear();
+        LeafIndices.clear();
+        LeafCount = 0;
+        CounterTotal.clear();
+        CounterDenominator = 0;
+    }
 };
 
 
@@ -101,13 +170,13 @@ public:
         Data.at(projection).LastUsed = ++UsageClock;
     }
 
-    /* Drop computed projections, least recently used first, until at most maxProjections remain and at
-     * least bytesToFree bytes have been released. Returns the number of bytes released.
+    /* Drop computed projections, both tiers, least recently used first, until at most maxProjections
+     * remain and at least bytesToFree bytes have been released. Returns the number of bytes released.
      */
     size_t EvictLeastRecentlyUsed(size_t maxProjections, size_t bytesToFree) {
         TVector<std::pair<ui64, const TProjection*>> computed;
         for (const auto& projectionAndData : Data) {
-            if (!projectionAndData.second.Feature.empty()) {
+            if (!projectionAndData.second.IsEmpty()) {
                 computed.emplace_back(projectionAndData.second.LastUsed, &projectionAndData.first);
             }
         }
@@ -120,7 +189,7 @@ public:
             }
             auto& projectionData = Data.at(*lastUsedAndProjection.second);
             freed += GetProjectionDataSize(projectionData);
-            projectionData.Feature.clear();
+            projectionData.Clear();
             --remaining;
         }
         return freed;
@@ -131,9 +200,11 @@ public:
     }
 
     TConstArrayRef<ui8> GetData(const TCtr& ctr, ui32 datasetIdx) const override {
-        const ui8* allDataPtr = Data.at(
+        const auto& column = Data.at(
             ctr.Projection
-        ).Feature[ctr.CtrIdx][ctr.TargetBorderIdx][ctr.PriorIdx].data();
+        ).Feature[ctr.CtrIdx][ctr.TargetBorderIdx][ctr.PriorIdx];
+        Y_ASSERT(!column.empty()); // the border must have been expanded by EnsureOnlineCtrColumns
+        const ui8* allDataPtr = column.data();
         return TConstArrayRef<ui8>(
             allDataPtr + DatasetsObjectRanges[datasetIdx].Begin,
             allDataPtr + DatasetsObjectRanges[datasetIdx].End
@@ -144,17 +215,15 @@ public:
         Data[projection];
     }
 
-    // bytes held by the computed ctr columns of one projection
+    // bytes held by both tiers of one projection
     static size_t GetProjectionDataSize(const TOnlineCtrPerProjectionData& projectionData) {
-        size_t size = 0;
-        for (const auto& ctrData : projectionData.Feature) {
-            for (size_t borderIdx = 0; borderIdx < ctrData.GetYSize(); ++borderIdx) {
-                for (size_t priorIdx = 0; priorIdx < ctrData.GetXSize(); ++priorIdx) {
-                    size += ctrData[borderIdx][priorIdx].size();
-                }
-            }
-        }
-        return size;
+        return projectionData.GetExpandedDataSize() + projectionData.GetCompactDataSize();
+    }
+
+    // bytes held by the expanded ctr columns of a projection, 0 if it is not in the cache
+    size_t GetExpandedDataSize(const TProjection& projection) const {
+        const auto* projectionData = Data.FindPtr(projection);
+        return projectionData ? projectionData->GetExpandedDataSize() : 0;
     }
 
     // bytes held by all computed ctr columns
@@ -201,25 +270,47 @@ inline ui8 CalcCTR(float countInClass, int totalCount, float prior, float shift,
 void CalcNormalization(const TVector<float>& priors, TVector<float>* shift, TVector<float>* norm);
 
 
-void ComputeOnlineCTRs(
+/* Compute the compact tier (leaf indices) of proj in onlineCtrStorage if it is not there yet.
+ * No ctr columns are expanded.
+ */
+void EnsureOnlineCtrLeafIndices(
     const NCB::TTrainingDataProviders& data,
+    const TFold& fold,
     const TProjection& proj,
-    const TCtrHelper& ctrHelper,
-    const NCB::TFeaturesArraySubsetIndexing& foldLearnPermutationFeaturesSubset,
-    const TVector<TVector<int>>& foldLearnTargetClass,
-    const TVector<int>& foldTargetClassesCount,
-    const NCatboostOptions::TCatFeatureParams& catFeatureParams,
-    NPar::ILocalExecutor* localExecutor,
-    NCB::TScratchCache* scratchCache,
-    IOnlineCtrProjectionDataWriter* writer
+    TLearnContext* ctx,
+    TOwnedOnlineCtr* onlineCtrStorage
 );
 
+/* Expand the columns of ctr ctrIdx for target borders [borderBegin, borderEnd), all priors, computing the
+ * compact tier first if needed. borderEnd < 0 means all borders. Borders that are already expanded are kept.
+ */
+void EnsureOnlineCtrColumns(
+    const NCB::TTrainingDataProviders& data,
+    const TFold& fold,
+    const TProjection& proj,
+    TLearnContext* ctx,
+    TOwnedOnlineCtr* onlineCtrStorage,
+    ui32 ctrIdx,
+    int borderBegin = 0,
+    int borderEnd = -1
+);
+
+// Expand all columns of all ctrs of proj, computing the compact tier first if needed.
 void ComputeOnlineCTRs(
     const NCB::TTrainingDataProviders& data,
     const TFold& fold,
     const TProjection& proj,
     TLearnContext* ctx,
     TOwnedOnlineCtr* onlineCtrStorage
+);
+
+// Free the expanded columns of ctr ctrIdx for target borders [borderBegin, borderEnd); keeps the compact tier.
+void ReleaseOnlineCtrColumns(
+    TOwnedOnlineCtr* onlineCtrStorage,
+    const TProjection& proj,
+    ui32 ctrIdx,
+    int borderBegin,
+    int borderEnd
 );
 
 

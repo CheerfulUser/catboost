@@ -64,14 +64,21 @@ struct TCandidatesInfoList {
     {
     }
 
-    SAVELOAD(Candidates, ShouldDropCtrAfterCalc);
+    SAVELOAD(Candidates, ShouldDropCtrAfterCalc, MaxCandidatesToExpandAtOnce);
 
 public:
     // All candidates here are either float or one-hot, or have the same
     // projection.
     // TODO(annaveronika): put projection out, because currently it's not clear.
     TVector<TCandidateInfo> Candidates;
+
+    // online ctr lists only: free the expanded ctr columns once the candidates are scored
     bool ShouldDropCtrAfterCalc = false;
+
+    /* online ctr lists with ShouldDropCtrAfterCalc only: expand and score the candidates in chunks of at
+     * most this many columns at a time, 0 means all at once
+     */
+    ui32 MaxCandidatesToExpandAtOnce = 0;
 };
 
 using TCandidateList = TVector<TCandidatesInfoList>;
