@@ -621,10 +621,13 @@ static void SelectCtrsToDropAfterCalc(
         << fullNeededMemoryForCtrs / GB << Endl;
 
     // columns a scoring thread may hold while its list is being scored, at least one column
-    const size_t availableMemory = memoryLimit - Min(memoryLimit, nonDroppableMemory);
-    const size_t transientMemoryPerThread = Max<size_t>(availableMemory / Max(threadCount, 1), sampleCount);
-    const ui32 maxCandidatesToExpandAtOnce = Max<ui32>(1, transientMemoryPerThread / sampleCount);
+    const auto transientMemoryPerThread = [&] () -> size_t {
+        const size_t availableMemory = memoryLimit - Min(memoryLimit, nonDroppableMemory);
+        return Max<size_t>(availableMemory / Max(threadCount, 1), sampleCount);
+    };
 
+    // first pass: keep the lists whose columns fit beside the transient columns of the other threads
+    const size_t transientBeforeKeeping = transientMemoryPerThread();
     ForEachCtrCandidate(
         [&] (TCandidatesInfoList* candSubList) {
             const auto& proj = candSubList->Candidates[0].SplitEnsemble.SplitCandidate.Ctr.Projection;
@@ -633,11 +636,22 @@ static void SelectCtrsToDropAfterCalc(
             }
             const size_t neededMem = (size_t)sampleCount * candSubList->Candidates.size();
             const size_t maxMemForOtherThreadsApprox
-                = (size_t)(threadCount - 1) * Min(neededMem, transientMemoryPerThread);
+                = (size_t)(threadCount - 1) * Min(neededMem, transientBeforeKeeping);
             if (nonDroppableMemory + neededMem + maxMemForOtherThreadsApprox <= memoryLimit) {
                 nonDroppableMemory += neededMem;
             } else {
                 candSubList->ShouldDropCtrAfterCalc = true;
+            }
+        },
+        candList);
+
+    /* second pass: the dropped lists are expanded in chunks sized from the memory that is left once the
+     * kept columns are accounted for, so kept columns and in-flight chunks together stay within the limit
+     */
+    const ui32 maxCandidatesToExpandAtOnce = Max<ui32>(1, transientMemoryPerThread() / sampleCount);
+    ForEachCtrCandidate(
+        [&] (TCandidatesInfoList* candSubList) {
+            if (candSubList->ShouldDropCtrAfterCalc) {
                 candSubList->MaxCandidatesToExpandAtOnce = maxCandidatesToExpandAtOnce;
             }
         },
