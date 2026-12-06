@@ -916,8 +916,9 @@ static void ExpandMissingOnlineCtrColumns(
             ++runBegin;
             continue;
         }
+        const int runLimit = Min(borderEnd, runBegin + ONLINE_CTR_BORDERS_PER_EXPANSION);
         int runEnd = runBegin + 1;
-        while (runEnd < borderEnd && !projectionData->HasExpandedColumns(ctrIdx, runEnd)) {
+        while (runEnd < runLimit && !projectionData->HasExpandedColumns(ctrIdx, runEnd)) {
             ++runEnd;
         }
         ExpandOnlineCtrColumns(

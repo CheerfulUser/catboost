@@ -689,10 +689,11 @@ static void ScoreCandidatesWithCtrExpansion(
         : candidateCount;
 
     /* Expanding a border costs one pass over the objects plus a small per-border increment, so very small
-     * chunks spend most of their time on the pass. Chunks are never smaller than this many borders unless
-     * the list itself is, which keeps the pass amortized at a transient cost of a few columns per object.
+     * chunks spend most of their time on the pass. Chunks are never smaller than one expansion's worth of
+     * borders unless the list itself is, which keeps the pass amortized at a transient cost of a few
+     * columns per object.
      */
-    constexpr int minBordersToExpandAtOnce = 16;
+    constexpr int minBordersToExpandAtOnce = ONLINE_CTR_BORDERS_PER_EXPANSION;
 
     int chunkBegin = 0;
     while (chunkBegin < candidateCount) {

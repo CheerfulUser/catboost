@@ -51,6 +51,12 @@ namespace NPar {
 
 const int SIMPLE_CLASSES_COUNT = 2;
 
+/* Target borders of one ctr are expanded this many at a time. One expansion pass over the objects keeps a
+ * count table of leafCount * (borders + 1) ints, so the cap bounds that scratch while the per-border
+ * increment of the pass stays amortized.
+ */
+constexpr int ONLINE_CTR_BORDERS_PER_EXPANSION = 16;
+
 
 class TOnlineCtrBase : public TThrRefBase {
 public:
