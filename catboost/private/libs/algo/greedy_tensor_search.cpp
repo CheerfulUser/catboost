@@ -805,7 +805,7 @@ static void CalcBestScore(
                         /*stats3d*/nullptr,
                         /*pairwiseStats*/nullptr,
                         scoreCalcer.Get(),
-                        &ctx->ScratchCache);
+                        /*scratchCache*/ nullptr);
                     scoreCalcer->GetScores().swap(allScores[oneCandidate]);
             };
             ScoreCandidatesWithCtrExpansion(
