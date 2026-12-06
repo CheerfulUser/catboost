@@ -66,6 +66,40 @@ TConstArrayRef<ui8> TPrecomputedOnlineCtr::GetData(const TCtr& ctr, ui32 dataset
     return TConstArrayRef<ui8>(*arraySubset.GetSrc(), dataProvider.GetObjectCount());
 }
 
+void CalcNormalization(const TVector<float>& priors, TVector<float>* shift, TVector<float>* norm) {
+    shift->yresize(priors.size());
+    norm->yresize(priors.size());
+    for (int i = 0; i < priors.ysize(); ++i) {
+        float prior = priors[i];
+        float left = Min(0.0f, prior);
+        float right = Max(1.0f, prior);
+        (*shift)[i] = -left;
+        (*norm)[i] = (right - left);
+    }
+}
+
+
+namespace {
+    // Blocked 2-stage calculation director
+    class TBlockedCalcer {
+    public:
+        explicit TBlockedCalcer(int blockSize)
+            : BlockSize(blockSize) {
+        }
+        template <typename TCalc1, typename TCalc2>
+        void Calc(TCalc1 calc1, TCalc2 calc2, int datasetIdx, int docCount) {
+            for (int blockStart = 0; blockStart < docCount; blockStart += BlockSize) {
+                const int nextBlockStart = Min<int>(docCount, blockStart + BlockSize);
+                calc1(blockStart, nextBlockStart, datasetIdx);
+                calc2(blockStart, nextBlockStart, datasetIdx);
+            }
+        }
+
+    private:
+        const int BlockSize;
+    };
+}
+
 /* Quantized ctr values of a Borders or Buckets ctr for target borders [borderBegin, borderEnd) of a
  * target with more than two classes. Per leaf a running total and, per border in the range, a running count
  * of the earlier learn objects whose class is at most that border (Borders) or equals it (Buckets) are kept,
