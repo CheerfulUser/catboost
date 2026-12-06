@@ -486,7 +486,6 @@ static void CalcStatsPointwise(
     int depth,
     int splitStatsCount,
     NPar::ILocalExecutor* localExecutor,
-    NCB::TScratchCache* scratchCache,
     TBucketStatsRefOptionalHolder* stats
 ) {
     Y_ASSERT(!isCaching || depth > 0);
@@ -516,11 +515,7 @@ static void CalcStatsPointwise(
                 : indexRange;
 
             if (output->NonInited()) {
-                if (scratchCache) {
-                    (*output) = TBucketStatsRefOptionalHolder(statsCount, scratchCache);
-                } else {
-                    (*output) = TBucketStatsRefOptionalHolder(statsCount);
-                }
+                (*output) = TBucketStatsRefOptionalHolder(statsCount);
             } else {
                 Y_ASSERT(docIndexRange.Begin == 0);
             }
@@ -792,8 +787,7 @@ void CalcStatsAndScores(
     TBucketStatsCache* statsFromPrevTree,
     TStats3D* stats3d,
     TPairwiseStats* pairwiseStats,
-    IScoreCalcer* scoreCalcer,
-    NCB::TScratchCache* scratchCache
+    IScoreCalcer* scoreCalcer
 ) {
     CB_ENSURE(
         stats3d || pairwiseStats || scoreCalcer,
@@ -898,7 +892,6 @@ void CalcStatsAndScores(
                 depth,
                 splitStatsCount,
                 localExecutor,
-                scratchCache,
                 stats);
         };
 

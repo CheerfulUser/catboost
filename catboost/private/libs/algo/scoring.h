@@ -3,7 +3,6 @@
 #include "online_ctr.h"
 #include "score_calcers.h"
 
-#include <catboost/private/libs/algo_helpers/scratch_cache.h>
 #include <catboost/private/libs/data_types/pair.h>
 
 #include <util/generic/vector.h>
@@ -58,10 +57,7 @@ void CalcStatsAndScores(
     TPairwiseStats* pairwiseStats,
 
     // can be nullptr, if so - don't calc and return this data (used in dictributed mode now)
-    IScoreCalcer* scoreCalcer,
-
-    // can be nullptr, if so per-candidate statistics buffers are allocated instead of borrowed
-    NCB::TScratchCache* scratchCache = nullptr
+    IScoreCalcer* scoreCalcer
 );
 
 TVector<double> GetScores(
